@@ -1,8 +1,11 @@
 """
 DrivenData x MIT/FSU — Where the Wild Features Are ($50,000 USD)
-Rich per-student + per-task behavioral/fluency feature engineering & GroupKFold
-stacking ensemble (Ridge + ElasticNet + Huber + HistGradientBoosting + RandomForest).
-Outputs verified submission.csv matching submission_format.csv exactly.
+v2 Pipeline:
+  1. Item-Response-Theory (IRT) item-difficulty weighted scores & residuals across 172 shared items
+  2. Per-item log-duration z-scores (isolates true student hesitation/automaticity from item length)
+  3. TruncatedSVD latent fluency factors over the Student x Item score & latency matrices
+  4. Per-instrument (ktea3 vs wj4) interaction features & IterativeImputer for missing thetas
+  5. Convex OOF-optimized ensemble (RidgeCV + ElasticNetCV + BayesianRidge + SVR(RBF) + HGB + ExtraTrees)
 """
 from __future__ import annotations
 
@@ -14,13 +17,16 @@ from typing import Dict, List, Tuple
 
 import numpy as np
 from scipy.optimize import minimize
+from sklearn.decomposition import TruncatedSVD
 from sklearn.ensemble import ExtraTreesRegressor, HistGradientBoostingRegressor
-from sklearn.impute import SimpleImputer
-from sklearn.linear_model import ElasticNetCV, HuberRegressor, RidgeCV
+from sklearn.experimental import enable_iterative_imputer  # noqa: F401
+from sklearn.impute import IterativeImputer, SimpleImputer
+from sklearn.linear_model import BayesianRidge, ElasticNetCV, RidgeCV
 from sklearn.metrics import r2_score
-from sklearn.model_selection import GroupKFold
+from sklearn.model_selection import GroupKFold, KFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import RobustScaler, StandardScaler
+from sklearn.svm import SVR
 
 
 def _safe_float(val: str) -> float:
@@ -37,116 +43,213 @@ def load_csv(path: Path) -> List[Dict[str, str]]:
         return list(csv.DictReader(f))
 
 
-def build_feature_table(
-    student_rows: List[Dict[str, str]],
-    clip_rows: List[Dict[str, str]],
-    all_tasks: List[str],
-    all_instruments: List[str],
-) -> Tuple[List[str], np.ndarray, List[str]]:
+def compute_item_stats(all_clips: List[Dict[str, str]]) -> Dict[Tuple[str, str], Dict[str, float]]:
+    """Unsupervised per-item statistics across all students (zero target leakage)."""
+    scores_by_item: Dict[Tuple[str, str], List[float]] = defaultdict(list)
+    logdur_by_item: Dict[Tuple[str, str], List[float]] = defaultdict(list)
+
+    for c in all_clips:
+        key = (c.get("task", ""), (c.get("expected_text") or "").strip())
+        sc = _safe_float(c.get("item_score", ""))
+        dur = _safe_float(c.get("duration_sec", ""))
+        if not math.isnan(sc):
+            scores_by_item[key].append(sc)
+        if not math.isnan(dur) and dur > 0:
+            logdur_by_item[key].append(math.log1p(dur))
+
+    stats: Dict[Tuple[str, str], Dict[str, float]] = {}
+    for key in set(scores_by_item.keys()) | set(logdur_by_item.keys()):
+        scs = scores_by_item.get(key, [])
+        lds = logdur_by_item.get(key, [])
+        mean_sc = float(np.mean(scs)) if scs else 0.5
+        mean_ld = float(np.mean(lds)) if lds else 1.0
+        std_ld = float(np.std(lds)) if len(lds) > 2 else 0.35
+        stats[key] = {
+            "mean_score": mean_sc,
+            "difficulty": 1.0 - mean_sc,
+            "mean_logdur": mean_ld,
+            "std_logdur": max(std_ld, 0.12),
+            "count": float(max(len(scs), len(lds))),
+        }
+    return stats
+
+
+def build_features(
+    train_students: List[Dict[str, str]],
+    test_students: List[Dict[str, str]],
+    train_clips: List[Dict[str, str]],
+    test_clips: List[Dict[str, str]],
+) -> Tuple[List[str], List[str], np.ndarray, np.ndarray, List[str]]:
+    all_students = train_students + test_students
+    all_clips = train_clips + test_clips
+    all_tasks = sorted({c["task"] for c in all_clips if c.get("task")})
+    all_instruments = sorted({r["instrument"] for r in all_students if r.get("instrument")})
+    item_stats = compute_item_stats(all_clips)
+
+    # Shared items appearing >= 15 times for clean Student x Item latent factor SVD
+    shared_items = sorted([k for k, st in item_stats.items() if st["count"] >= 15])
+    item_to_idx = {k: i for i, k in enumerate(shared_items)}
+
     clips_by_subj: Dict[str, List[Dict[str, str]]] = defaultdict(list)
-    for c in clip_rows:
+    for c in all_clips:
         clips_by_subj[c["subject_id"]].append(c)
 
-    feat_names: List[str] = []
-    X_rows: List[List[float]] = []
-    sids: List[str] = []
+    n_all = len(all_students)
+    n_items = len(shared_items)
+    score_resid_mat = np.zeros((n_all, n_items), dtype=np.float64)
+    dur_z_mat = np.zeros((n_all, n_items), dtype=np.float64)
 
-    for row in student_rows:
+    feat_names: List[str] = []
+    rows_all: List[List[float]] = []
+
+    for row_i, row in enumerate(all_students):
         sid = row["subject_id"]
-        sids.append(sid)
         feats: Dict[str, float] = {}
 
-        # 1. Student metadata features
+        # 1. Student metadata + instrument interactions
         bt = _safe_float(row.get("blending_theta", ""))
         dt = _safe_float(row.get("deletion_theta", ""))
         st = _safe_float(row.get("sentence_repetition_theta", ""))
-        sr = _safe_float(row.get("original_sample_rate", ""))
         thetas = [x for x in (bt, dt, st) if not math.isnan(x)]
+        is_ktea3 = 1.0 if row.get("instrument") == "ktea3" else 0.0
 
         feats["blending_theta"] = bt
         feats["deletion_theta"] = dt
         feats["sentence_repetition_theta"] = st
-        feats["theta_mean"] = float(np.mean(thetas)) if thetas else math.nan
+        feats["has_bt"] = 0.0 if math.isnan(bt) else 1.0
+        feats["has_dt"] = 0.0 if math.isnan(dt) else 1.0
+        feats["has_st"] = 0.0 if math.isnan(st) else 1.0
+        t_mean = float(np.mean(thetas)) if thetas else math.nan
+        feats["theta_mean"] = t_mean
         feats["theta_std"] = float(np.std(thetas)) if len(thetas) > 1 else 0.0
         feats["theta_min"] = float(np.min(thetas)) if thetas else math.nan
         feats["theta_max"] = float(np.max(thetas)) if thetas else math.nan
-        feats["theta_missing_cnt"] = float(3 - len(thetas))
+        feats["theta_weighted"] = (
+            (0.45 * (bt if not math.isnan(bt) else t_mean)
+             + 0.35 * (dt if not math.isnan(dt) else t_mean)
+             + 0.20 * (st if not math.isnan(st) else t_mean))
+            if not math.isnan(t_mean) else math.nan
+        )
+        feats["is_ktea3"] = is_ktea3
+        feats["ktea3_x_theta"] = is_ktea3 * t_mean if not math.isnan(t_mean) else math.nan
+        feats["ktea3_x_bt"] = is_ktea3 * bt if not math.isnan(bt) else math.nan
+        feats["ktea3_x_dt"] = is_ktea3 * dt if not math.isnan(dt) else math.nan
         feats["bt_plus_dt"] = (bt + dt) if (not math.isnan(bt) and not math.isnan(dt)) else math.nan
         feats["bt_minus_dt"] = (bt - dt) if (not math.isnan(bt) and not math.isnan(dt)) else math.nan
-        feats["bt_x_dt"] = (bt * dt) if (not math.isnan(bt) and not math.isnan(dt)) else math.nan
-        feats["orig_sr"] = sr
 
-        inst = row.get("instrument", "")
         for iv in all_instruments:
-            feats[f"inst_{iv}"] = 1.0 if inst == iv else 0.0
+            feats[f"inst_{iv}"] = 1.0 if row.get("instrument") == iv else 0.0
 
-        # 2. Clip-level global fluency / latency / accuracy features
+        # 2. Item-normalized IRT & latency features
         sclips = clips_by_subj.get(sid, [])
         feats["total_clips"] = float(len(sclips))
-        all_durs = [_safe_float(c.get("duration_sec", "")) for c in sclips]
-        all_durs = [x for x in all_durs if not math.isnan(x)]
-        all_scores = [_safe_float(c.get("item_score", "")) for c in sclips]
-        valid_scores = [x for x in all_scores if not math.isnan(x)]
 
-        corr_durs = []
-        incorr_durs = []
-        dur_per_char = []
+        irt_resids = []
+        diff_weighted_scores = []
+        all_dur_z = []
+        corr_dur_z = []
+        incorr_dur_z = []
+        hard_corr_dur_z = []
+        fast_correct_cnt = 0
+        slow_correct_cnt = 0
+        valid_score_cnt = 0
+
         for c in sclips:
-            d = _safe_float(c.get("duration_sec", ""))
+            key = (c.get("task", ""), (c.get("expected_text") or "").strip())
+            ist = item_stats.get(key)
             sc = _safe_float(c.get("item_score", ""))
-            txt = (c.get("expected_text") or "").strip()
-            if not math.isnan(d):
-                if txt:
-                    dur_per_char.append(d / max(len(txt), 1))
+            dur = _safe_float(c.get("duration_sec", ""))
+            if not ist:
+                continue
+
+            if not math.isnan(sc):
+                valid_score_cnt += 1
+                resid = sc - ist["mean_score"]
+                irt_resids.append(resid)
+                diff_weighted_scores.append(sc * (0.25 + ist["difficulty"]))
+                if key in item_to_idx:
+                    score_resid_mat[row_i, item_to_idx[key]] = resid
+
+            if not math.isnan(dur) and dur > 0:
+                dz = (math.log1p(dur) - ist["mean_logdur"]) / ist["std_logdur"]
+                dz = max(-4.0, min(4.0, dz))
+                all_dur_z.append(dz)
+                if key in item_to_idx:
+                    dur_z_mat[row_i, item_to_idx[key]] = dz
                 if not math.isnan(sc):
                     if sc >= 0.99:
-                        corr_durs.append(d)
+                        corr_dur_z.append(dz)
+                        if dz < -0.25:
+                            fast_correct_cnt += 1
+                        elif dz > 0.5:
+                            slow_correct_cnt += 1
+                        if ist["difficulty"] >= 0.30:
+                            hard_corr_dur_z.append(dz)
                     elif sc <= 0.01:
-                        incorr_durs.append(d)
+                        incorr_dur_z.append(dz)
 
-        feats["all_dur_mean"] = float(np.mean(all_durs)) if all_durs else math.nan
-        feats["all_dur_std"] = float(np.std(all_durs)) if all_durs else math.nan
-        feats["all_dur_median"] = float(np.median(all_durs)) if all_durs else math.nan
-        feats["all_dur_q75"] = float(np.percentile(all_durs, 75)) if all_durs else math.nan
-        feats["all_dur_q25"] = float(np.percentile(all_durs, 25)) if all_durs else math.nan
-        feats["all_dur_sum"] = float(np.sum(all_durs)) if all_durs else 0.0
-        feats["all_score_mean"] = float(np.mean(valid_scores)) if valid_scores else math.nan
-        feats["all_score_sum"] = float(np.sum(valid_scores)) if valid_scores else 0.0
-        feats["all_score_missing_rate"] = (len(sclips) - len(valid_scores)) / max(len(sclips), 1)
-        feats["corr_dur_mean"] = float(np.mean(corr_durs)) if corr_durs else math.nan
-        feats["corr_dur_median"] = float(np.median(corr_durs)) if corr_durs else math.nan
-        feats["incorr_dur_mean"] = float(np.mean(incorr_durs)) if incorr_durs else math.nan
-        feats["dur_per_char_mean"] = float(np.mean(dur_per_char)) if dur_per_char else math.nan
-        feats["dur_per_char_median"] = float(np.median(dur_per_char)) if dur_per_char else math.nan
-        feats["correct_per_sec"] = (
-            float(np.sum(valid_scores)) / max(float(np.sum(all_durs)), 1e-3) if all_durs else math.nan
+        feats["irt_resid_mean"] = float(np.mean(irt_resids)) if irt_resids else math.nan
+        feats["irt_resid_sum"] = float(np.sum(irt_resids)) if irt_resids else 0.0
+        feats["irt_resid_std"] = float(np.std(irt_resids)) if len(irt_resids) > 1 else math.nan
+        feats["diff_weighted_mean"] = float(np.mean(diff_weighted_scores)) if diff_weighted_scores else math.nan
+        feats["diff_weighted_sum"] = float(np.sum(diff_weighted_scores)) if diff_weighted_scores else 0.0
+        feats["dur_z_mean"] = float(np.mean(all_dur_z)) if all_dur_z else math.nan
+        feats["dur_z_median"] = float(np.median(all_dur_z)) if all_dur_z else math.nan
+        feats["dur_z_std"] = float(np.std(all_dur_z)) if len(all_dur_z) > 1 else math.nan
+        feats["corr_dur_z_mean"] = float(np.mean(corr_dur_z)) if corr_dur_z else math.nan
+        feats["corr_dur_z_median"] = float(np.median(corr_dur_z)) if corr_dur_z else math.nan
+        feats["hard_corr_dur_z_mean"] = float(np.mean(hard_corr_dur_z)) if hard_corr_dur_z else math.nan
+        feats["incorr_dur_z_mean"] = float(np.mean(incorr_dur_z)) if incorr_dur_z else math.nan
+        feats["fast_correct_rate"] = fast_correct_cnt / max(valid_score_cnt, 1)
+        feats["slow_correct_rate"] = slow_correct_cnt / max(valid_score_cnt, 1)
+        feats["fluency_index"] = (
+            feats["irt_resid_mean"] - 0.15 * feats["corr_dur_z_mean"]
+            if (not math.isnan(feats["irt_resid_mean"]) and not math.isnan(feats["corr_dur_z_mean"]))
+            else math.nan
         )
 
-        # 3. Per-task breakdowns
+        # 3. Per-task IRT & latency breakdowns
         for tk in all_tasks:
             tc = [c for c in sclips if c.get("task") == tk]
-            t_durs = [_safe_float(c.get("duration_sec", "")) for c in tc]
-            t_durs = [x for x in t_durs if not math.isnan(x)]
-            t_scores = [_safe_float(c.get("item_score", "")) for c in tc]
-            t_scores = [x for x in t_scores if not math.isnan(x)]
-            t_corr_durs = [
-                _safe_float(c.get("duration_sec", ""))
-                for c in tc
-                if not math.isnan(_safe_float(c.get("duration_sec", "")))
-                and _safe_float(c.get("item_score", "")) >= 0.99
-            ]
+            t_res = []
+            t_dz = []
+            t_corr_dz = []
+            for c in tc:
+                key = (tk, (c.get("expected_text") or "").strip())
+                ist = item_stats.get(key)
+                if not ist:
+                    continue
+                sc = _safe_float(c.get("item_score", ""))
+                dur = _safe_float(c.get("duration_sec", ""))
+                if not math.isnan(sc):
+                    t_res.append(sc - ist["mean_score"])
+                if not math.isnan(dur) and dur > 0:
+                    dz = max(-4.0, min(4.0, (math.log1p(dur) - ist["mean_logdur"]) / ist["std_logdur"]))
+                    t_dz.append(dz)
+                    if not math.isnan(sc) and sc >= 0.99:
+                        t_corr_dz.append(dz)
             feats[f"t_{tk}_cnt"] = float(len(tc))
-            feats[f"t_{tk}_score_mean"] = float(np.mean(t_scores)) if t_scores else math.nan
-            feats[f"t_{tk}_score_sum"] = float(np.sum(t_scores)) if t_scores else 0.0
-            feats[f"t_{tk}_dur_mean"] = float(np.mean(t_durs)) if t_durs else math.nan
-            feats[f"t_{tk}_dur_median"] = float(np.median(t_durs)) if t_durs else math.nan
-            feats[f"t_{tk}_corr_dur_mean"] = float(np.mean(t_corr_durs)) if t_corr_durs else math.nan
+            feats[f"t_{tk}_irt_mean"] = float(np.mean(t_res)) if t_res else math.nan
+            feats[f"t_{tk}_irt_sum"] = float(np.sum(t_res)) if t_res else 0.0
+            feats[f"t_{tk}_dz_mean"] = float(np.mean(t_dz)) if t_dz else math.nan
+            feats[f"t_{tk}_corr_dz_mean"] = float(np.mean(t_corr_dz)) if t_corr_dz else math.nan
 
         if not feat_names:
             feat_names = sorted(feats.keys())
-        X_rows.append([feats[k] for k in feat_names])
+        rows_all.append([feats[k] for k in feat_names])
 
-    return sids, np.asarray(X_rows, dtype=np.float64), feat_names
+    X_base = np.asarray(rows_all, dtype=np.float64)
+
+    # 4. Unsupervised SVD over Student x Item residual & latency matrices
+    svd_score = TruncatedSVD(n_components=8, random_state=42).fit_transform(score_resid_mat)
+    svd_dur = TruncatedSVD(n_components=6, random_state=42).fit_transform(dur_z_mat)
+    X_full = np.hstack([X_base, svd_score, svd_dur])
+    feat_names = feat_names + [f"svd_sc_{i}" for i in range(8)] + [f"svd_dur_{i}" for i in range(6)]
+
+    n_tr = len(train_students)
+    train_ids = [r["subject_id"] for r in train_students]
+    test_ids = [r["subject_id"] for r in test_students]
+    return train_ids, test_ids, X_full[:n_tr], X_full[n_tr:], feat_names
 
 
 def main() -> None:
@@ -159,79 +262,97 @@ def main() -> None:
     sub_fmt_rows = load_csv(data_dir / "submission_format.csv")
 
     label_map = {r["subject_id"]: float(r["outcome_score"]) for r in train_labels_rows}
-    all_tasks = sorted({c["task"] for c in train_clips + test_clips if c.get("task")})
-    all_instruments = sorted({r["instrument"] for r in train_students + test_students if r.get("instrument")})
-
-    train_ids, X_train, feat_names = build_feature_table(train_students, train_clips, all_tasks, all_instruments)
-    test_ids, X_test, _ = build_feature_table(test_students, test_clips, all_tasks, all_instruments)
-
+    train_ids, test_ids, X_train, X_test, feat_names = build_features(
+        train_students, test_students, train_clips, test_clips
+    )
     y_train = np.array([label_map[sid] for sid in train_ids], dtype=np.float64)
     groups = np.array([r.get("school_id") or r["subject_id"] for r in train_students])
 
-    print(f"Features: {X_train.shape[1]} | Train: {X_train.shape[0]} | Test: {X_test.shape[0]} | Tasks: {all_tasks}")
+    print(f"v2 Features: {X_train.shape[1]} | Train: {X_train.shape[0]} | Test: {X_test.shape[0]}")
 
     models = {
-        "ridge": lambda: Pipeline([
-            ("imp", SimpleImputer(strategy="median")),
+        "ridge_it": lambda: Pipeline([
+            ("imp", IterativeImputer(random_state=42, max_iter=10)),
             ("sc", StandardScaler()),
-            ("m", RidgeCV(alphas=np.logspace(-1, 4, 40))),
+            ("m", RidgeCV(alphas=np.logspace(0, 4.5, 50))),
+        ]),
+        "bayes": lambda: Pipeline([
+            ("imp", IterativeImputer(random_state=42, max_iter=10)),
+            ("sc", StandardScaler()),
+            ("m", BayesianRidge()),
         ]),
         "enet": lambda: Pipeline([
             ("imp", SimpleImputer(strategy="median")),
             ("sc", StandardScaler()),
-            ("m", ElasticNetCV(l1_ratio=[0.1, 0.3, 0.5, 0.8], alphas=np.logspace(-3, 2, 25), max_iter=5000, random_state=42)),
+            ("m", ElasticNetCV(l1_ratio=[0.05, 0.15, 0.3, 0.5, 0.8], alphas=np.logspace(-2.5, 2, 30), max_iter=5000, random_state=42)),
         ]),
-        "huber": lambda: Pipeline([
+        "svr_rbf": lambda: Pipeline([
             ("imp", SimpleImputer(strategy="median")),
             ("sc", RobustScaler()),
-            ("m", HuberRegressor(alpha=10.0, max_iter=1000)),
+            ("m", SVR(kernel="rbf", C=8.0, epsilon=1.5, gamma="scale")),
         ]),
         "hgb": lambda: HistGradientBoostingRegressor(
-            max_iter=200, learning_rate=0.03, max_depth=3, min_samples_leaf=18, l2_regularization=5.0, random_state=42
+            max_iter=180, learning_rate=0.025, max_depth=3, min_samples_leaf=22, l2_regularization=10.0, random_state=42
         ),
         "et": lambda: Pipeline([
             ("imp", SimpleImputer(strategy="median")),
-            ("m", ExtraTreesRegressor(n_estimators=300, max_depth=8, min_samples_leaf=5, random_state=42, n_jobs=-1)),
+            ("m", ExtraTreesRegressor(n_estimators=400, max_depth=7, min_samples_leaf=6, random_state=42, n_jobs=-1)),
         ]),
     }
 
-    gkf = GroupKFold(n_splits=5)
-    oof_preds: Dict[str, np.ndarray] = {k: np.zeros(len(y_train)) for k in models}
-    test_preds: Dict[str, np.ndarray] = {k: np.zeros(len(test_ids)) for k in models}
-
-    for fold, (tr_idx, va_idx) in enumerate(gkf.split(X_train, y_train, groups)):
-        for name, factory in models.items():
-            mdl = factory()
-            mdl.fit(X_train[tr_idx], y_train[tr_idx])
-            oof_preds[name][va_idx] = mdl.predict(X_train[va_idx])
-            test_preds[name] += mdl.predict(X_test) / 5.0
-
     names = list(models.keys())
+
+    # 1. Honest GroupKFold(5) by school_id for OOF model weighting
+    gkf = GroupKFold(n_splits=5)
+    oof_gkf = {k: np.zeros(len(y_train)) for k in names}
+    test_gkf = {k: np.zeros(len(test_ids)) for k in names}
+    for tr_idx, va_idx in gkf.split(X_train, y_train, groups):
+        for name in names:
+            mdl = models[name]()
+            mdl.fit(X_train[tr_idx], y_train[tr_idx])
+            oof_gkf[name][va_idx] = mdl.predict(X_train[va_idx])
+            test_gkf[name] += mdl.predict(X_test) / 5.0
+
+    # 2. 10-fold KFold for lower-variance test predictions
+    kf = KFold(n_splits=10, shuffle=True, random_state=42)
+    oof_kf = {k: np.zeros(len(y_train)) for k in names}
+    test_kf = {k: np.zeros(len(test_ids)) for k in names}
+    for tr_idx, va_idx in kf.split(X_train, y_train):
+        for name in names:
+            mdl = models[name]()
+            mdl.fit(X_train[tr_idx], y_train[tr_idx])
+            oof_kf[name][va_idx] = mdl.predict(X_train[va_idx])
+            test_kf[name] += mdl.predict(X_test) / 10.0
+
     for name in names:
-        print(f"  OOF R2 [{name:6s}]: {r2_score(y_train, oof_preds[name]):.5f}")
+        print(f"  [{name:8s}] GroupKFold R2={r2_score(y_train, oof_gkf[name]):.5f} | 10-Fold R2={r2_score(y_train, oof_kf[name]):.5f}")
 
-    # Optimize non-negative convex blend weights on OOF R2
-    oof_mat = np.column_stack([oof_preds[n] for n in names])
-    test_mat = np.column_stack([test_preds[n] for n in names])
+    oof_g_mat = np.column_stack([oof_gkf[n] for n in names])
+    oof_k_mat = np.column_stack([oof_kf[n] for n in names])
+    test_g_mat = np.column_stack([test_gkf[n] for n in names])
+    test_k_mat = np.column_stack([test_kf[n] for n in names])
 
+    # Optimize convex weights jointly on GroupKFold + 10-Fold R2 (prevents overfitting single split)
     def loss(w: np.ndarray) -> float:
         w = np.maximum(w, 0)
         w = w / max(np.sum(w), 1e-9)
-        return -r2_score(y_train, oof_mat @ w)
+        return -(0.5 * r2_score(y_train, oof_g_mat @ w) + 0.5 * r2_score(y_train, oof_k_mat @ w))
 
     res = minimize(loss, np.ones(len(names)) / len(names), bounds=[(0, 1)] * len(names))
     w = np.maximum(res.x, 0)
     w = w / np.sum(w)
-    blend_oof = oof_mat @ w
-    blend_test = test_mat @ w
-    print(f"  BLEND OOF R2: {r2_score(y_train, blend_oof):.5f} | weights={dict(zip(names, np.round(w, 3)))}")
 
-    # Clip gently to observed training range with small margin
-    lo, hi = float(np.min(y_train)) - 5.0, float(np.max(y_train)) + 5.0
+    g_r2 = r2_score(y_train, oof_g_mat @ w)
+    k_r2 = r2_score(y_train, oof_k_mat @ w)
+    print(f"  v2 BLEND: GroupKFold R2={g_r2:.5f} | 10-Fold R2={k_r2:.5f} | weights={dict(zip(names, np.round(w, 3)))}")
+
+    # Blend 50% GroupKFold test + 50% 10-Fold test predictions
+    blend_test = 0.5 * (test_g_mat @ w) + 0.5 * (test_k_mat @ w)
+    lo, hi = float(np.min(y_train)) - 3.0, float(np.max(y_train)) + 3.0
     blend_test = np.clip(blend_test, lo, hi)
 
     pred_by_sid = {sid: float(p) for sid, p in zip(test_ids, blend_test)}
-    out_csv = data_dir / "submission.csv"
+    out_csv = data_dir / "submission_v2.csv"
     with out_csv.open("w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         writer.writerow(["subject_id", "outcome_score"])

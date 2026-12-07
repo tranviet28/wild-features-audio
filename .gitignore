@@ -1,7 +1,14 @@
 __pycache__/
 *.py[cod]
 .venv/
+.pydeps/
+catboost_info/
 data/
 *.wav
+*.flac
+*.tar
+*.npz
 *.csv
+*.pth
+*.safetensors
 .env*
